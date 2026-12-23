@@ -29,7 +29,7 @@ class PipelineConfig:
         default_factory=lambda: os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1").strip().rstrip("/")
     )
     llm_model: str = field(
-        default_factory=lambda: os.getenv("LLM_MODEL", "llama-3.3-70b-versatile").strip()
+        default_factory=lambda: os.getenv("LLM_MODEL", "openai/gpt-oss-20b").strip()
     )
     llm_max_rpm: int = field(default_factory=lambda: max(1, int(os.getenv("LLM_MAX_RPM", "10"))))
     llm_max_rpd: int = field(default_factory=lambda: max(1, int(os.getenv("LLM_MAX_RPD", "100"))))
