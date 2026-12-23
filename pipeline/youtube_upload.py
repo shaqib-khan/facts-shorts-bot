@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
+import shutil
+import subprocess
 from pathlib import Path
 
 from google.auth.transport.requests import Request
@@ -44,6 +47,43 @@ def _get_credentials() -> Credentials:
     )
 
 
+def validate_short_video(video_path: Path, max_sec: float = 60.5) -> tuple[int, int, float]:
+    """Verify video is vertical 9:16 and within YouTube Shorts duration limit using ffprobe."""
+    if not video_path.exists():
+        raise FileNotFoundError(f"Video file not found: {video_path}")
+    if not shutil.which("ffprobe"):
+        return (1080, 1920, 0.0)
+
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height:format=duration",
+        "-of",
+        "json",
+        str(video_path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        raise RuntimeError(f"ffprobe failed on {video_path}: {res.stderr[-500:]}")
+    info = json.loads(res.stdout)
+    streams = info.get("streams") or []
+    width = int(streams[0]["width"]) if streams else 0
+    height = int(streams[0]["height"]) if streams else 0
+    duration = float((info.get("format") or {}).get("duration") or 0.0)
+
+    if width <= 0 or height <= 0 or height <= width:
+        raise ValueError(f"Video is not vertical 9:16 ({width}x{height}); refusing to upload as non-Short.")
+    if duration > max_sec:
+        raise ValueError(f"Video duration {duration:.1f}s exceeds YouTube Shorts limit ({max_sec:.0f}s).")
+    if (width, height) != (1080, 1920):
+        print(f"      [warn] Vertical resolution is {width}x{height} (expected 1080x1920).")
+    return (width, height, duration)
+
+
 def upload_short(
     video_path: Path,
     title: str,
@@ -52,14 +92,23 @@ def upload_short(
     category_id: str = "28",
     privacy_status: str = "private",
 ) -> str:
-    """Upload a video to YouTube and return the uploaded video ID."""
+    """Validate Shorts spec (9:16, <=60s), upload to YouTube, and return the video ID."""
+    validate_short_video(video_path)
+
+    clean_title = title.strip()[:100]
+    if "#shorts" not in clean_title.lower():
+        clean_title = f"{clean_title[:91]} #shorts"
+    clean_desc = description.strip()[:5000]
+    if "#shorts" not in clean_desc.lower():
+        clean_desc = f"{clean_desc}\n\n#shorts".strip()
+
     creds = _get_credentials()
     youtube = build("youtube", "v3", credentials=creds)
 
     body = {
         "snippet": {
-            "title": title[:100],
-            "description": description[:5000],
+            "title": clean_title,
+            "description": clean_desc,
             "tags": tags[:15],
             "categoryId": category_id,
         },

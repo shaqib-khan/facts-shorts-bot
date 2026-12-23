@@ -115,13 +115,14 @@ def _ytdlp_base_opts(run_dir: Path | None = None) -> dict:
     return opts
 
 
-def pick_candidate_url(
+def pick_candidate_urls(
     config: PipelineConfig,
     url: str | None = None,
     query: str | None = None,
     run_dir: Path | None = None,
-) -> dict:
-    """Resolve a direct URL or search YouTube for an unprocessed Facts/Science/History video."""
+    max_candidates: int = 5,
+) -> list[dict]:
+    """Resolve a direct URL or return several unprocessed Facts/Science/History candidates."""
     ydl_opts = {
         **_ytdlp_base_opts(run_dir),
         "extract_flat": True,
@@ -135,14 +136,17 @@ def pick_candidate_url(
             entries = [e for e in info["entries"] if e and not is_processed(config.history_file, e.get("id", ""))]
             if not entries:
                 raise RuntimeError("No unprocessed videos found in the provided playlist/channel.")
-            chosen = entries[0]
-            return {"id": chosen["id"], "url": chosen.get("url") or f"https://www.youtube.com/watch?v={chosen['id']}"}
-        return {"id": info["id"], "url": info.get("webpage_url") or url}
+            return [
+                {"id": e["id"], "url": e.get("url") or f"https://www.youtube.com/watch?v={e['id']}"}
+                for e in entries[:max_candidates]
+            ]
+        return [{"id": info["id"], "url": info.get("webpage_url") or url}]
 
     search_query = query or random.choice(DEFAULT_QUERIES)
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        results = ydl.extract_info(f"ytsearch10:{search_query}", download=False)
+        results = ydl.extract_info(f"ytsearch12:{search_query}", download=False)
 
+    candidates: list[dict] = []
     entries = results.get("entries", []) if results else []
     for entry in entries:
         if not entry:
@@ -153,12 +157,55 @@ def pick_candidate_url(
             continue
         if dur and (dur < config.min_source_sec or dur > config.max_source_sec):
             continue
-        return {
-            "id": vid,
-            "url": entry.get("url") or f"https://www.youtube.com/watch?v={vid}",
-        }
+        candidates.append(
+            {
+                "id": vid,
+                "url": entry.get("url") or f"https://www.youtube.com/watch?v={vid}",
+            }
+        )
+        if len(candidates) >= max_candidates:
+            break
 
-    raise RuntimeError(f"No suitable unprocessed videos found for query: {search_query!r}")
+    if not candidates:
+        raise RuntimeError(f"No suitable unprocessed videos found for query: {search_query!r}")
+    return candidates
+
+
+def pick_candidate_url(
+    config: PipelineConfig,
+    url: str | None = None,
+    query: str | None = None,
+    run_dir: Path | None = None,
+) -> dict:
+    """Backward-compatible helper returning the top unprocessed candidate video."""
+    return pick_candidate_urls(config, url=url, query=query, run_dir=run_dir, max_candidates=1)[0]
+
+
+def _download_with_format_fallbacks(base_opts: dict, target_url: str) -> None:
+    """Try progressively broader yt-dlp format selectors to avoid format-unavailable crashes."""
+    format_selectors = [
+        "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b",
+        "bestvideo+bestaudio/best",
+        "b",
+    ]
+    last_exc: Exception | None = None
+    for fmt in format_selectors:
+        dl_opts = {
+            **base_opts,
+            "format": fmt,
+            "merge_output_format": "mp4",
+        }
+        try:
+            with yt_dlp.YoutubeDL(dl_opts) as ydl:
+                ydl.download([target_url])
+            return
+        except yt_dlp.utils.DownloadError as exc:
+            last_exc = exc
+            if "Requested format is not available" in str(exc):
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
 
 
 def fetch_source_video(
@@ -167,62 +214,84 @@ def fetch_source_video(
     url: str | None = None,
     query: str | None = None,
     download_video: bool = True,
+    use_whisper: bool = False,
 ) -> SourceVideo:
-    """Download a source video (optional for dry-run) and its English subtitles."""
+    """Download a source video (trying fallbacks) and fetch subtitles or transcribe via Faster-Whisper."""
     run_dir.mkdir(parents=True, exist_ok=True)
-    candidate = pick_candidate_url(config, url=url, query=query, run_dir=run_dir)
-    target_url = candidate["url"]
+    candidates = pick_candidate_urls(config, url=url, query=query, run_dir=run_dir, max_candidates=5)
 
     base_opts = {
         **_ytdlp_base_opts(run_dir),
         "outtmpl": str(run_dir / "source.%(ext)s"),
     }
 
-    with yt_dlp.YoutubeDL({**base_opts, "skip_download": True, "ignore_no_formats_error": True}) as ydl:
-        info = ydl.extract_info(target_url, download=False)
+    last_error: Exception | None = None
+    for candidate in candidates:
+        target_url = candidate["url"]
+        try:
+            with yt_dlp.YoutubeDL({**base_opts, "skip_download": True, "ignore_no_formats_error": True}) as ydl:
+                info = ydl.extract_info(target_url, download=False)
+        except yt_dlp.utils.DownloadError as exc:
+            print(f"      [warn] Skipping candidate {candidate['id']} metadata error ({exc}).")
+            last_error = exc
+            continue
 
-    # Fetch English subtitles best-effort (YouTube may rate-limit subtitle endpoints with HTTP 429)
-    sub_opts = {
-        **base_opts,
-        "writesubtitles": True,
-        "writeautomaticsub": True,
-        "subtitleslangs": ["en", "en-US", "en-GB"],
-        "subtitlesformat": "vtt",
-        "skip_download": True,
-    }
-    try:
-        with yt_dlp.YoutubeDL(sub_opts) as ydl:
-            ydl.download([target_url])
-    except yt_dlp.utils.DownloadError as exc:
-        print(f"      [warn] Subtitle download skipped ({exc}); continuing without captions.")
+        # Clean any stale files from previous failed candidate attempts
+        for stale in run_dir.glob("source.*"):
+            try:
+                stale.unlink()
+            except OSError:
+                pass
 
-    if download_video:
-        dl_opts = {
-            **base_opts,
-            "format": "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b",
-            "merge_output_format": "mp4",
-        }
-        with yt_dlp.YoutubeDL(dl_opts) as ydl:
-            ydl.download([target_url])
+        if download_video:
+            try:
+                _download_with_format_fallbacks(base_opts, target_url)
+            except yt_dlp.utils.DownloadError as exc:
+                print(f"      [warn] Skipping candidate {candidate['id']} ({exc}).")
+                last_error = exc
+                continue
 
-    video_id = info["id"]
-    video_path = run_dir / "source.mp4"
-    if not video_path.exists():
-        # Fallback if yt-dlp saved another extension
-        mp4s = list(run_dir.glob("source.*"))
-        media = [p for p in mp4s if p.suffix.lower() in {".mp4", ".mkv", ".webm"}]
-        video_path = media[0] if media else None
+        video_id = info["id"]
+        video_path = run_dir / "source.mp4"
+        if download_video and not video_path.exists():
+            media = [p for p in run_dir.glob("source.*") if p.suffix.lower() in {".mp4", ".mkv", ".webm"}]
+            video_path = media[0] if media else None
 
-    vtt_files = sorted(run_dir.glob("source*.vtt"))
-    segments = parse_vtt(vtt_files[0]) if vtt_files else []
+        segments: list[TranscriptSegment] = []
+        if not use_whisper:
+            # Fetch English subtitles best-effort (YouTube may rate-limit with HTTP 429)
+            sub_opts = {
+                **base_opts,
+                "writesubtitles": True,
+                "writeautomaticsub": True,
+                "subtitleslangs": ["en", "en-US", "en-GB"],
+                "subtitlesformat": "vtt",
+                "skip_download": True,
+            }
+            try:
+                with yt_dlp.YoutubeDL(sub_opts) as ydl:
+                    ydl.download([target_url])
+            except yt_dlp.utils.DownloadError as exc:
+                print(f"      [warn] Subtitle download skipped ({exc}).")
 
-    return SourceVideo(
-        video_id=video_id,
-        title=info.get("title", "Untitled"),
-        url=info.get("webpage_url", target_url),
-        channel=info.get("uploader", "Unknown Creator"),
-        duration=float(info.get("duration") or 0),
-        video_path=video_path if download_video else None,
-        segments=segments,
-    )
+            vtt_files = sorted(run_dir.glob("source*.vtt"))
+            segments = parse_vtt(vtt_files[0]) if vtt_files else []
+
+        # Local Faster-Whisper fallback when explicitly requested or when YouTube captions failed
+        if (use_whisper or not segments) and download_video and video_path and video_path.exists():
+            from pipeline.transcriber import transcribe_media
+
+            segments = transcribe_media(video_path, video_id=video_id, config=config)
+
+        return SourceVideo(
+            video_id=video_id,
+            title=info.get("title", "Untitled"),
+            url=info.get("webpage_url", target_url),
+            channel=info.get("uploader", "Unknown Creator"),
+            duration=float(info.get("duration") or 0),
+            video_path=video_path if download_video else None,
+            segments=segments,
+        )
+
+    raise RuntimeError(f"All candidate videos failed to download. Last error: {last_error}")
 

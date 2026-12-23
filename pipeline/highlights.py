@@ -1,15 +1,14 @@
-"""AI-powered highlight selection for Facts, Science & History clips."""
+"""AI-powered highlight & metadata selection for Facts, Science & History Shorts."""
 
 from __future__ import annotations
 
-import json
+import hashlib
 import re
 from dataclasses import dataclass
 
-import httpx
-
 from pipeline.config import PipelineConfig
 from pipeline.fetcher import SourceVideo, TranscriptSegment
+from pipeline.llm_client import QuotaExhaustedError, call_llm_json, make_cache_key
 
 HOOK_KEYWORDS = (
     "did you know",
@@ -32,7 +31,7 @@ HOOK_KEYWORDS = (
 
 @dataclass
 class ClipPlan:
-    """Selected highlight window and YouTube metadata."""
+    """Selected highlight window and complete YouTube Shorts metadata."""
 
     start_sec: float
     end_sec: float
@@ -40,9 +39,11 @@ class ClipPlan:
     yt_title: str
     yt_description: str
     tags: list[str]
+    hashtags: list[str] | None = None
+    source: str = "fallback"  # "llm" or "fallback"
 
 
-def _format_transcript_for_llm(segments: list[TranscriptSegment], max_chars: int = 16000) -> str:
+def _format_transcript_for_llm(segments: list[TranscriptSegment], max_chars: int = 12000) -> str:
     lines: list[str] = []
     total = 0
     for seg in segments:
@@ -54,9 +55,26 @@ def _format_transcript_for_llm(segments: list[TranscriptSegment], max_chars: int
     return "\n".join(lines)
 
 
+def _normalize_hashtags(raw: object) -> list[str]:
+    defaults = ["#shorts", "#facts", "#science", "#history", "#didyouknow"]
+    if not isinstance(raw, list):
+        return defaults
+    tags: list[str] = []
+    for item in raw:
+        t = re.sub(r"[^a-zA-Z0-9_]", "", str(item).lstrip("#")).lower()
+        if t:
+            h = f"#{t}"
+            if h not in tags:
+                tags.append(h)
+    if "#shorts" not in tags:
+        tags.insert(0, "#shorts")
+    return tags[:8] or defaults
+
+
 def _fallback_highlight(source: SourceVideo, config: PipelineConfig) -> ClipPlan:
     """Score transcript windows by fact/science hook keywords, or pick a clean mid-video slice."""
-    target_len = min(45.0, float(config.clip_max_sec))
+    max_len = min(float(config.clip_max_sec), float(config.max_short_sec))
+    target_len = min(45.0, max_len)
     if source.duration > 0:
         max_start = max(0.0, source.duration - target_len)
     else:
@@ -84,6 +102,7 @@ def _fallback_highlight(source: SourceVideo, config: PipelineConfig) -> ClipPlan
         end_sec = min(end_sec, source.duration)
 
     clean_title = re.sub(r"\s+", " ", source.title).strip()[:75]
+    hashtags = ["#shorts", "#facts", "#science", "#history", "#didyouknow"]
     return ClipPlan(
         start_sec=round(best_start, 2),
         end_sec=round(end_sec, 2),
@@ -92,84 +111,95 @@ def _fallback_highlight(source: SourceVideo, config: PipelineConfig) -> ClipPlan
         yt_description=(
             f"Clipped from: {source.title} ({source.channel})\n"
             f"Original video: {source.url}\n\n"
-            "#shorts #facts #science #history #didyouknow"
+            f"{' '.join(hashtags)}"
         ),
         tags=["shorts", "facts", "science", "history", "education"],
+        hashtags=hashtags,
+        source="fallback",
     )
 
 
 def select_highlight(source: SourceVideo, config: PipelineConfig) -> ClipPlan:
-    """Use an OpenAI-compatible LLM to pick the best Facts/Science/History clip, with fallback."""
+    """Use ONE cached, rate-limited LLM request to pick highlight + all Shorts metadata."""
     if not config.llm_api_key or not source.segments:
         return _fallback_highlight(source, config)
 
+    max_len = min(int(config.clip_max_sec), int(config.max_short_sec))
     transcript_text = _format_transcript_for_llm(source.segments)
-    prompt = f"""You are a viral YouTube Shorts editor specializing in Facts, Science, and History.
-Given the timestamped transcript below from "{source.title}" by {source.channel} (duration: {source.duration:.0f}s),
-select ONE self-contained segment between {config.clip_min_sec} and {config.clip_max_sec} seconds long that:
-1. Starts on a strong curiosity hook, surprising fact, or historical turning point.
-2. Ends cleanly on a complete thought or punchline.
+    transcript_hash = hashlib.sha256(transcript_text.encode("utf-8", errors="ignore")).hexdigest()[:16]
+    cache_key = make_cache_key(
+        config.llm_model,
+        "highlight_v2",
+        f"{source.video_id}|{config.clip_min_sec}|{max_len}|{transcript_hash}",
+    )
 
-Return ONLY valid JSON with these exact keys:
-{{
-  "start_sec": <number>,
-  "end_sec": <number>,
-  "hook": "<3-6 word uppercase visual hook>",
-  "yt_title": "<catchy title under 85 chars ending with #shorts>",
-  "tags": ["facts", "science", "history", "shorts"]
-}}
-
-Transcript:
-{transcript_text}
-"""
+    prompt = (
+        f'You are a viral YouTube Shorts editor specializing in Facts, Science, and History.\n'
+        f'From "{source.title}" by {source.channel} (duration: {source.duration:.0f}s), select ONE '
+        f'self-contained segment between {config.clip_min_sec} and {max_len} seconds that starts on a '
+        f'curiosity hook and ends cleanly on a complete thought.\n'
+        f'Return ONLY valid JSON with these exact keys:\n'
+        f'{{\n'
+        f'  "start_sec": <number>,\n'
+        f'  "end_sec": <number>,\n'
+        f'  "hook": "<3-6 word uppercase visual hook>",\n'
+        f'  "yt_title": "<catchy title under 85 chars ending with #shorts>",\n'
+        f'  "yt_description": "<2 concise engaging sentences>",\n'
+        f'  "hashtags": ["#shorts", "#facts", "#science", "#history", "<1-2 topic hashtags>"],\n'
+        f'  "tags": ["shorts", "facts", "science", "history", "<3-6 topic tags>"]\n'
+        f'}}\n\n'
+        f'Transcript:\n{transcript_text}'
+    )
 
     try:
-        resp = httpx.post(
-            f"{config.llm_base_url}/chat/completions",
-            headers={
-                "Authorization": f"Bearer {config.llm_api_key}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": config.llm_model,
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0.4,
-            },
-            timeout=45.0,
-        )
-        resp.raise_for_status()
-        content = resp.json()["choices"][0]["message"]["content"]
-        match = re.search(r"\{.*\}", content, re.DOTALL)
-        if not match:
-            return _fallback_highlight(source, config)
+        data = call_llm_json(prompt, config=config, cache_key=cache_key, temperature=0.4, timeout=45.0)
+    except QuotaExhaustedError as exc:
+        print(f"      [warn] Groq quota exhausted ({exc}); using local keyword highlight fallback.")
+        return _fallback_highlight(source, config)
 
-        data = json.loads(match.group(0))
+    if not data:
+        return _fallback_highlight(source, config)
+
+    try:
         start = float(data["start_sec"])
         end = float(data["end_sec"])
         dur = end - start
-        if dur < config.clip_min_sec or dur > config.clip_max_sec + 5:
-            end = start + min(45.0, float(config.clip_max_sec))
+        if dur < config.clip_min_sec or dur > max_len:
+            end = start + min(45.0, float(max_len))
         if source.duration > 0:
             end = min(end, source.duration)
             start = max(0.0, min(start, max(0.0, end - config.clip_min_sec)))
+        if end - start > config.max_short_sec:
+            end = start + float(config.max_short_sec)
 
-        yt_title = str(data.get("yt_title", source.title))[:95]
+        yt_title = str(data.get("yt_title", source.title)).strip()[:95]
         if "#shorts" not in yt_title.lower():
             yt_title = f"{yt_title[:85]} #shorts"
 
-        tags = [str(t) for t in data.get("tags", ["facts", "science", "history", "shorts"])][:10]
+        hashtags = _normalize_hashtags(data.get("hashtags"))
+        raw_desc = str(data.get("yt_description", "")).strip()
+        full_desc = (
+            f"{raw_desc}\n\n"
+            f"Clipped from: {source.title} ({source.channel})\n"
+            f"Original video: {source.url}\n\n"
+            f"{' '.join(hashtags)}"
+        ).strip()
+
+        raw_tags = data.get("tags", ["facts", "science", "history", "shorts"])
+        tags = [str(t).strip()[:30] for t in raw_tags if str(t).strip()][:12]
+        if "shorts" not in {t.lower() for t in tags}:
+            tags.insert(0, "shorts")
+
         return ClipPlan(
             start_sec=round(start, 2),
             end_sec=round(end, 2),
             hook=str(data.get("hook", "MIND-BLOWING FACT")).upper()[:40],
             yt_title=yt_title,
-            yt_description=(
-                f"Clipped from: {source.title} ({source.channel})\n"
-                f"Original video: {source.url}\n\n"
-                "#shorts #facts #science #history #didyouknow"
-            ),
+            yt_description=full_desc,
             tags=tags,
+            hashtags=hashtags,
+            source="llm",
         )
-    except Exception:
+    except (KeyError, TypeError, ValueError) as exc:
+        print(f"      [warn] Invalid LLM highlight payload ({exc}); using local fallback.")
         return _fallback_highlight(source, config)
-

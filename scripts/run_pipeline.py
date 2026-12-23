@@ -15,7 +15,8 @@ from pipeline.captions import build_ass_subtitles
 from pipeline.config import PipelineConfig
 from pipeline.fetcher import fetch_source_video
 from pipeline.highlights import select_highlight
-from pipeline.history import mark_processed
+from pipeline.history import compute_file_hash, is_duplicate_upload, mark_processed
+from pipeline.llm_client import get_quota_summary
 from pipeline.renderer import render_vertical_clip
 from pipeline.youtube_upload import upload_short
 
@@ -42,12 +43,26 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Fetch metadata + subtitles and plan highlight without downloading video or rendering.",
     )
+    parser.add_argument(
+        "--use-whisper",
+        action="store_true",
+        help="Force local Faster-Whisper transcription instead of YouTube VTT captions.",
+    )
+    parser.add_argument(
+        "--quota-status",
+        action="store_true",
+        help="Print current Groq API quota/cache summary and exit.",
+    )
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
     config = PipelineConfig()
+
+    if args.quota_status:
+        print(f"[LLM] {get_quota_summary(config)}")
+        return 0
 
     run_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     run_dir = config.runs_dir / run_id
@@ -60,12 +75,13 @@ def main() -> int:
         url=args.url or None,
         query=args.query or None,
         download_video=not args.dry_run,
+        use_whisper=args.use_whisper,
     )
     print(f"      Selected: {source.title} ({source.video_id}, {len(source.segments)} caption segments)")
 
     print("[2/4] Selecting Facts/Science/History highlight...")
     plan = select_highlight(source, config)
-    print(f"      Window: {plan.start_sec:.1f}s -> {plan.end_sec:.1f}s | Hook: {plan.hook}")
+    print(f"      Source: {plan.source} | Window: {plan.start_sec:.1f}s -> {plan.end_sec:.1f}s | Hook: {plan.hook}")
     print(f"      Title : {plan.yt_title}")
 
     ass_path = run_dir / "captions.ass"
@@ -114,22 +130,35 @@ def main() -> int:
     )
     print(f"      Rendered: {output_mp4}")
 
+    file_hash = compute_file_hash(output_mp4)
     uploaded_id = None
     if args.upload:
-        print(f"[4/4] Uploading to YouTube (privacy={args.privacy})...")
-        uploaded_id = upload_short(
-            video_path=output_mp4,
-            title=plan.yt_title,
-            description=plan.yt_description,
-            tags=plan.tags,
-            category_id=config.yt_category_id,
-            privacy_status=args.privacy,
-        )
-        print(f"      Uploaded! https://youtube.com/shorts/{uploaded_id}")
+        is_dup, reason = is_duplicate_upload(config.history_file, source.video_id, plan.yt_title, file_hash)
+        if is_dup:
+            print(f"[4/4] Skipping duplicate upload ({reason}).")
+        else:
+            print(f"[4/4] Uploading to YouTube (privacy={args.privacy})...")
+            uploaded_id = upload_short(
+                video_path=output_mp4,
+                title=plan.yt_title,
+                description=plan.yt_description,
+                tags=plan.tags,
+                category_id=config.yt_category_id,
+                privacy_status=args.privacy,
+            )
+            print(f"      Uploaded! https://youtube.com/shorts/{uploaded_id}")
     else:
         print("[4/4] Skipping upload (pass --upload to publish to YouTube).")
 
-    mark_processed(config.history_file, source.video_id, source.title, yt_video_id=uploaded_id)
+    mark_processed(
+        config.history_file,
+        source.video_id,
+        source.title,
+        yt_video_id=uploaded_id,
+        file_hash=file_hash,
+        uploaded_title=plan.yt_title if uploaded_id else None,
+    )
+    print(f"[LLM] Quota: {get_quota_summary(config)}")
     return 0
 
 

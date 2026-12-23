@@ -17,6 +17,8 @@ from pipeline.cloud_short import (
     synthesize_voice,
 )
 from pipeline.config import PipelineConfig
+from pipeline.history import compute_file_hash, is_duplicate_upload, mark_processed
+from pipeline.llm_client import get_quota_summary
 from pipeline.youtube_upload import upload_short
 
 
@@ -48,21 +50,37 @@ def main() -> int:
     render_cloud_short(images, voice_mp3, segments, plan.hook, output_mp4)
     print(f"      Rendered: {output_mp4}")
 
+    file_hash = compute_file_hash(output_mp4)
+    yt_id = None
     if args.upload:
-        print(f"[4/4] Uploading to YouTube (privacy={args.privacy})...")
-        yt_id = upload_short(
-            video_path=output_mp4,
-            title=plan.title,
-            description=f"{plan.narration}\n\n#shorts #facts #science #history #didyouknow",
-            tags=["shorts", "facts", "science", "history", "didyouknow"],
-            category_id=config.yt_category_id,
-            privacy_status=args.privacy,
-        )
-        print(f"      Uploaded! https://youtube.com/shorts/{yt_id}")
+        is_dup, reason = is_duplicate_upload(config.history_file, plan.topic_id, plan.title, file_hash)
+        if is_dup:
+            print(f"[4/4] Skipping duplicate upload ({reason}).")
+        else:
+            print(f"[4/4] Uploading to YouTube (privacy={args.privacy})...")
+            yt_id = upload_short(
+                video_path=output_mp4,
+                title=plan.title,
+                description=plan.description or f"{plan.narration}\n\n#shorts #facts #science #history #didyouknow",
+                tags=plan.tags or ["shorts", "facts", "science", "history", "didyouknow"],
+                category_id=config.yt_category_id,
+                privacy_status=args.privacy,
+            )
+            print(f"      Uploaded! https://youtube.com/shorts/{yt_id}")
     else:
         print("[4/4] Skipping upload (pass --upload to publish).")
 
     mark_cloud_topic(config.history_file, plan.topic_id)
+    if yt_id:
+        mark_processed(
+            config.history_file,
+            plan.topic_id,
+            plan.title,
+            yt_video_id=yt_id,
+            file_hash=file_hash,
+            uploaded_title=plan.title,
+        )
+    print(f"[LLM] Quota: {get_quota_summary(config)}")
     return 0
 
 

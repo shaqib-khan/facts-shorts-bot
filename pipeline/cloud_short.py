@@ -19,6 +19,7 @@ from PIL import Image, ImageDraw
 from pipeline.captions import build_ass_subtitles
 from pipeline.config import PipelineConfig
 from pipeline.fetcher import TranscriptSegment
+from pipeline.llm_client import QuotaExhaustedError, call_llm_json, make_cache_key
 
 BUILT_IN_TOPICS: list[dict] = [
     {
@@ -125,13 +126,17 @@ BUILT_IN_TOPICS: list[dict] = [
 
 @dataclass
 class CloudShortPlan:
-    """Generated script and scene prompts for a cloud Short."""
+    """Generated script, metadata, and scene prompts for a cloud Short."""
 
     topic_id: str
     title: str
     hook: str
     narration: str
     scenes: list[str]
+    description: str = ""
+    hashtags: list[str] | None = None
+    tags: list[str] | None = None
+    source: str = "built_in"  # "llm" or "built_in"
 
 
 def _load_used_topics(history_file: Path) -> set[str]:
@@ -160,58 +165,80 @@ def mark_cloud_topic(history_file: Path, topic_id: str) -> None:
 
 
 def generate_cloud_plan(config: PipelineConfig) -> CloudShortPlan:
-    """Generate a Facts/Science/History Short plan via LLM if configured, else built-in pool."""
+    """Generate script, title, description, hashtags & scenes in ONE cached Groq request."""
     used = _load_used_topics(config.history_file)
 
     if config.llm_api_key:
+        avoid_list = ", ".join(sorted(used)[-15:]) or "none"
+        cache_key = make_cache_key(
+            config.llm_model,
+            "cloud_short_v2",
+            f"slot={len(used)}|avoid={avoid_list}",
+        )
         prompt = (
-            "Write a viral 35-second YouTube Short script about a mind-blowing Science, History, or Space fact. "
-            "Return ONLY valid JSON with keys: "
-            '{"title": "<under 85 chars ending with #shorts>", '
-            '"hook": "<3-5 word uppercase hook>", '
+            "Write a viral 35-second YouTube Short about a mind-blowing Science, History, or Space fact. "
+            f"Avoid repeating these previous topics: {avoid_list}. "
+            "Return ONLY valid JSON with these exact keys:\n"
+            '{"title": "<catchy title under 85 chars ending with #shorts>", '
+            '"hook": "<3-5 word uppercase visual hook>", '
             '"narration": "<75-95 words plain spoken English, no emojis or brackets>", '
-            '"scenes": ["<4 vivid vertical image prompts>"]}'
+            '"description": "<2 concise engaging sentences>", '
+            '"hashtags": ["#shorts", "#facts", "#science", "#history", "<1-2 topic hashtags>"], '
+            '"tags": ["shorts", "facts", "science", "history", "<3-5 topic tags>"], '
+            '"scenes": ["<4 vivid vertical 9:16 image prompts>"]}'
         )
         try:
-            resp = httpx.post(
-                f"{config.llm_base_url}/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {config.llm_api_key}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": config.llm_model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.7,
-                },
-                timeout=40.0,
-            )
-            resp.raise_for_status()
-            content = resp.json()["choices"][0]["message"]["content"]
-            match = re.search(r"\{.*\}", content, re.DOTALL)
-            if match:
-                data = json.loads(match.group(0))
-                title = str(data["title"])[:95]
+            data = call_llm_json(prompt, config=config, cache_key=cache_key, temperature=0.7, timeout=40.0)
+        except QuotaExhaustedError as exc:
+            print(f"      [warn] Groq quota exhausted ({exc}); using built-in topic pool.")
+            data = None
+
+        if data:
+            try:
+                title = str(data["title"]).strip()[:95]
                 if "#shorts" not in title.lower():
                     title = f"{title[:85]} #shorts"
+                raw_hashtags = data.get("hashtags") or ["#shorts", "#facts", "#science", "#history", "#didyouknow"]
+                hashtags = [
+                    h if str(h).startswith("#") else f"#{h}"
+                    for h in raw_hashtags
+                    if str(h).strip()
+                ][:8]
+                if "#shorts" not in {h.lower() for h in hashtags}:
+                    hashtags.insert(0, "#shorts")
+                raw_tags = data.get("tags") or ["shorts", "facts", "science", "history", "didyouknow"]
+                tags = [str(t).strip()[:30] for t in raw_tags if str(t).strip()][:12]
+                narration = str(data["narration"]).strip()
+                desc_body = str(data.get("description") or narration).strip()
+                description = f"{desc_body}\n\n{' '.join(hashtags)}"
+                scenes = [str(s) for s in data.get("scenes", []) if str(s).strip()][:4]
                 return CloudShortPlan(
-                    topic_id=f"llm_{abs(hash(title)) % 1000000}",
+                    topic_id=f"llm_{re.sub(r'[^a-z0-9]+', '_', title.lower()).strip('_')[:40]}",
                     title=title,
                     hook=str(data.get("hook", "MIND-BLOWING FACT")).upper()[:35],
-                    narration=str(data["narration"]).strip(),
-                    scenes=[str(s) for s in data.get("scenes", [])][:4] or BUILT_IN_TOPICS[0]["scenes"],
+                    narration=narration,
+                    scenes=scenes or BUILT_IN_TOPICS[0]["scenes"],
+                    description=description,
+                    hashtags=hashtags,
+                    tags=tags,
+                    source="llm",
                 )
-        except Exception:
-            pass
+            except (KeyError, TypeError, ValueError) as exc:
+                print(f"      [warn] Invalid cloud LLM payload ({exc}); using built-in topic pool.")
 
     available = [t for t in BUILT_IN_TOPICS if t["id"] not in used] or BUILT_IN_TOPICS
     chosen = random.choice(available)
+    hashtags = ["#shorts", "#facts", "#science", "#history", "#didyouknow"]
     return CloudShortPlan(
         topic_id=chosen["id"],
         title=chosen["title"],
         hook=chosen["hook"],
         narration=chosen["narration"],
         scenes=chosen["scenes"],
+        description=f"{chosen['narration']}\n\n{' '.join(hashtags)}",
+        hashtags=hashtags,
+        tags=["shorts", "facts", "science", "history", "didyouknow"],
+        source="built_in",
     )
 
 

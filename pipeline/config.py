@@ -31,8 +31,16 @@ class PipelineConfig:
     llm_model: str = field(
         default_factory=lambda: os.getenv("LLM_MODEL", "llama-3.3-70b-versatile").strip()
     )
+    llm_max_rpm: int = field(default_factory=lambda: max(1, int(os.getenv("LLM_MAX_RPM", "10"))))
+    llm_max_rpd: int = field(default_factory=lambda: max(1, int(os.getenv("LLM_MAX_RPD", "100"))))
+    llm_max_retries: int = field(default_factory=lambda: max(0, int(os.getenv("LLM_MAX_RETRIES", "2"))))
+    llm_cache_ttl_days: int = field(default_factory=lambda: max(1, int(os.getenv("LLM_CACHE_TTL_DAYS", "30"))))
+    whisper_model: str = field(default_factory=lambda: os.getenv("WHISPER_MODEL", "base").strip())
+    whisper_device: str = field(default_factory=lambda: os.getenv("WHISPER_DEVICE", "auto").strip())
+    whisper_compute_type: str = field(default_factory=lambda: os.getenv("WHISPER_COMPUTE_TYPE", "int8").strip())
     clip_min_sec: int = field(default_factory=lambda: int(os.getenv("CLIP_MIN_SEC", "25")))
     clip_max_sec: int = field(default_factory=lambda: int(os.getenv("CLIP_MAX_SEC", "55")))
+    max_short_sec: int = field(default_factory=lambda: min(60, int(os.getenv("MAX_SHORT_SEC", "60"))))
     min_source_sec: int = field(default_factory=lambda: int(os.getenv("MIN_SOURCE_SEC", "90")))
     max_source_sec: int = field(default_factory=lambda: int(os.getenv("MAX_SOURCE_SEC", "2700")))
     output_dir: Path = field(default_factory=lambda: Path(os.getenv("OUTPUT_DIR", "output")))
@@ -46,3 +54,18 @@ class PipelineConfig:
     def runs_dir(self) -> Path:
         return self.output_dir / "runs"
 
+    @property
+    def cache_dir(self) -> Path:
+        return self.output_dir / "cache"
+
+    @property
+    def llm_cache_file(self) -> Path:
+        return self.cache_dir / "llm_cache.json"
+
+    @property
+    def quota_file(self) -> Path:
+        return self.cache_dir / "groq_quota.json"
+
+    @property
+    def transcript_cache_dir(self) -> Path:
+        return self.cache_dir / "transcripts"
