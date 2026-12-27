@@ -32,6 +32,8 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     config = PipelineConfig()
+    config.history_file.parent.mkdir(parents=True, exist_ok=True)
+    config.cache_dir.mkdir(parents=True, exist_ok=True)
     run_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     run_dir = config.runs_dir / f"cloud_{run_id}"
     run_dir.mkdir(parents=True, exist_ok=True)
